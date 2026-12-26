@@ -226,6 +226,8 @@ class WteHttpClient:
         lora_name: Optional[str] = None,
         device_index: Optional[int] = None,
         is_checkpoint_format: bool = True,
+        *,
+        update_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Push tensors over CUDA IPC WTE (base weights and #70513 LoRA)."""
         del is_checkpoint_format
@@ -242,30 +244,39 @@ class WteHttpClient:
         )
         dev_idx = self.device_index if device_index is None else device_index
         ipc_payload, live_tensors = _encode_cuda_ipc_handles(prefixed, device_index=dev_idx)
+        if update_id is not None:
+            ipc_payload["update_id"] = update_id
         try:
             return self._post("/update_weights", {"update_info": ipc_payload})
         finally:
             del live_tensors
 
-    def update_weights_nccl(self, tensors: dict[str, torch.Tensor]) -> list[Any]:
+    def update_weights_nccl(
+        self, tensors: dict[str, torch.Tensor], *, update_id: Optional[str] = None
+    ) -> list[Any]:
         """Push tensors over cross-node NCCL WTE via :class:`NcclWteSender`."""
         if not tensors:
             return []
         self.ensure_wte_initialized()
         assert self._nccl_sender is not None
-        return self._nccl_sender.broadcast_tensors(tensors, [self])
+        return self._nccl_sender.broadcast_tensors(tensors, [self], update_id=update_id)
 
     def update_weights(
         self,
         tensors: dict[str, torch.Tensor],
         lora_name: Optional[str] = None,
         device_index: Optional[int] = None,
+        *,
+        update_id: Optional[str] = None,
     ) -> Any:
-        """Dispatch tensor transfer to the configured WTE backend (``ipc`` or ``nccl``)."""
+        """Send weights over IPC or NCCL for the active update session.
+
+        Pass the same ``update_id`` used to start a named session.
+        """
         if self.wte_backend == "nccl":
-            return self.update_weights_nccl(tensors)
+            return self.update_weights_nccl(tensors, update_id=update_id)
         return self.update_weights_ipc(
-            tensors, lora_name=lora_name, device_index=device_index
+            tensors, lora_name=lora_name, device_index=device_index, update_id=update_id
         )
 
     def update_lora_weights_http(

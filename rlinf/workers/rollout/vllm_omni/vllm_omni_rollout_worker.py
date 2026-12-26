@@ -98,6 +98,13 @@ class VllmOmniHTTPClient(WteHttpClient):
         res = super().get_weight_version()
         return str(res["weight_version"]) if isinstance(res, dict) and "weight_version" in res else str(res)
 
+    def get_chunk_update_id(self, update_id: str) -> str | None:
+        """Return the named update ID if Omni checks chunk ownership."""
+        status = super().get_weight_version()
+        if isinstance(status, dict) and "active_update_id" in status:
+            return update_id
+        return None
+
     def batch_step(self, payload: dict[str, Any]) -> dict[str, Any]:
         def _default(x: Any) -> Any:
             if isinstance(x, (torch.Tensor, np.ndarray)):
@@ -124,10 +131,13 @@ class VllmOmniHTTPClient(WteHttpClient):
 class _VllmOmniWTEWeightTarget(torch.nn.Module):
     """BucketWeightSyncer target that streams actor weights to vLLM-Omni via native WTE."""
 
-    def __init__(self, client: VllmOmniHTTPClient, device_index: int = 0) -> None:
+    def __init__(
+        self, client: VllmOmniHTTPClient, device_index: int, *, update_id: str | None
+    ) -> None:
         super().__init__()
         self.client = client
         self.device_index = device_index
+        self.update_id = update_id
         self.loaded_count = 0
 
     def load_state_dict(
@@ -145,7 +155,9 @@ class _VllmOmniWTEWeightTarget(torch.nn.Module):
         if not normalized:
             return
         converted = new_to_old_state_dict(normalized)
-        self.client.update_weights(converted, device_index=self.device_index)
+        self.client.update_weights(
+            converted, device_index=self.device_index, update_id=self.update_id
+        )
         self.loaded_count += len(converted)
 
 
@@ -244,7 +256,6 @@ class VllmOmniRolloutWorker(Worker):
             self._sync_weight_comm_options = self.weight_syncer.comm_options
 
         self._client: VllmOmniHTTPClient | None = None
-        self._weight_target: _VllmOmniWTEWeightTarget | None = None
         self._input_transform_fn = None
         self._output_transform_fn = None
         self._openpi_config_name = ""
@@ -341,7 +352,6 @@ class VllmOmniRolloutWorker(Worker):
 
         self._input_transform_fn = compose(input_transforms)
         self._output_transform_fn = compose(output_transforms)
-        self._weight_target = _VllmOmniWTEWeightTarget(self._client, device_index=self._ipc_device_index)
         self.log_info(
             f"VllmOmniRolloutWorker[rank={self._rank}] connected to {self._server_url} "
             f"(version={self.version}, ipc_device={self._ipc_device_index})."
@@ -705,7 +715,7 @@ class VllmOmniRolloutWorker(Worker):
     @Worker.timer("sync_model_from_actor")
     async def sync_model_from_actor(self) -> None:
         """Receive actor weights via BucketWeightSyncer and push to vLLM-Omni via native WTE."""
-        if self._client is None or self._weight_target is None:
+        if self._client is None:
             raise RuntimeError("init_worker() must be called before weight sync.")
         if self.weight_syncer is None or not isinstance(self.weight_syncer, BucketWeightSyncer):
             raise NotImplementedError("VllmOmniRolloutWorker requires BucketWeightSyncer.")
@@ -742,15 +752,16 @@ class VllmOmniRolloutWorker(Worker):
                 send=send_func,
             )
 
-        self._weight_target.loaded_count = 0
         next_ver = str(self.version + 1)
         update_id = f"rlinf-rank{self._rank}-v{next_ver}-{uuid.uuid4().hex[:8]}"
+        target = _VllmOmniWTEWeightTarget(
+            self._client,
+            self._ipc_device_index,
+            update_id=self._client.get_chunk_update_id(update_id),
+        )
         self._client.start_weight_update(update_id=update_id)
         try:
-            applied_version = await self.weight_syncer.apply(
-                self._weight_target,
-                recv_func,
-            )
+            applied_version = await self.weight_syncer.apply(target, recv_func)
             fin = self._client.finish_weight_update(
                 update_id=update_id,
                 weight_version=str(applied_version),
@@ -762,7 +773,7 @@ class VllmOmniRolloutWorker(Worker):
         self.version = int(actual_ver) if actual_ver.isdigit() else int(applied_version)
         self.log_info(
             f"vLLM-Omni WTE weight sync applied: version={self.version}, "
-            f"loaded={self._weight_target.loaded_count}."
+            f"loaded={target.loaded_count}."
         )
         gc.collect()
         if self.torch_platform is not None:
@@ -773,12 +784,17 @@ class VllmOmniRolloutWorker(Worker):
 
     def sync_model_from_actor_state_dict(self, state_dict: dict[str, torch.Tensor]) -> str:
         """Direct helper for pushing an actor state_dict to vLLM-Omni via native WTE."""
-        assert self._client is not None and self._weight_target is not None
+        assert self._client is not None
         next_ver = str(self.version + 1)
         update_id = f"rlinf-sync-v{next_ver}-{uuid.uuid4().hex[:8]}"
+        target = _VllmOmniWTEWeightTarget(
+            self._client,
+            self._ipc_device_index,
+            update_id=self._client.get_chunk_update_id(update_id),
+        )
         self._client.start_weight_update(update_id=update_id)
         try:
-            self._weight_target.load_state_dict(state_dict, strict=False)
+            target.load_state_dict(state_dict, strict=False)
             fin = self._client.finish_weight_update(update_id=update_id, weight_version=next_ver)
         except Exception:
             self._client.abort_weight_update(update_id=update_id)
