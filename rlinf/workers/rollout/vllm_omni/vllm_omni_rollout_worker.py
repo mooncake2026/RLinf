@@ -17,10 +17,13 @@
 from __future__ import annotations
 
 import gc
+import json
+import os
 import random
 import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import msgpack
 import numpy as np
@@ -59,7 +62,11 @@ from rlinf.utils.ckpt_convertor.openpi.openpi_to_openpi_pytorch import (
 )
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 from rlinf.utils.placement import HybridComponentPlacement
-from rlinf.workers.rollout.wte_http_client import WteHttpClient
+from rlinf.workers.rollout.wte_http_client import (
+    ManagedHttpServerLauncher,
+    ManagedServerConfig,
+    WteHttpClient,
+)
 
 
 def _pack_tensor(arr: Any) -> dict[str, Any]:
@@ -170,6 +177,38 @@ class _OmniSamplingPlan:
     action_dim: int
 
 
+def _validate_training_server_urls(
+    urls: list[str], world_size: int, *, purpose: str = "External vLLM-Omni training"
+) -> None:
+    if len(urls) < world_size:
+        raise ValueError(
+            f"{purpose} requires {world_size} rollout server URLs, "
+            f"one per rank; got {len(urls)}. Set rollout.vllm_omni.server_urls."
+        )
+    endpoints = set()
+    for rank, url in enumerate(urls[:world_size]):
+        try:
+            parsed = urlsplit(url.strip().rstrip("/"))
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid vLLM-Omni server URL for rollout rank {rank}."
+            ) from exc
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(
+                f"Expected an HTTP server URL for vLLM-Omni rollout rank {rank}."
+            )
+        if port is None:
+            port = 443 if parsed.scheme == "https" else 80
+        endpoint = (parsed.scheme, parsed.hostname, port, parsed.path)
+        if endpoint in endpoints:
+            raise ValueError(
+                f"{purpose} requires distinct server URLs; "
+                f"rank {rank} reuses an earlier rollout endpoint."
+            )
+        endpoints.add(endpoint)
+
+
 def _read_rollout_tensor(
     response: dict[str, Any], field: str, expected_shape: tuple[int | None, ...]
 ) -> torch.Tensor:
@@ -212,10 +251,9 @@ class VllmOmniRolloutWorker(Worker):
         Worker.__init__(self)
         self.cfg = cfg
         self._omni_cfg = cfg.rollout.get("vllm_omni", {})
-        server_urls = self._omni_cfg.get("server_urls", None)
+        server_urls = [str(url) for url in self._omni_cfg.get("server_urls") or []]
         if server_urls:
-            urls = list(server_urls)
-            self._server_url = str(urls[self._rank % len(urls)])
+            self._server_url = server_urls[self._rank % len(server_urls)]
         else:
             self._server_url = str(self._omni_cfg.get("server_url", "http://127.0.0.1:8100"))
         self._timeout = float(self._omni_cfg.get("timeout", 120.0))
@@ -237,6 +275,16 @@ class VllmOmniRolloutWorker(Worker):
         self.num_pipeline_stages = int(cfg.rollout.pipeline_stage_num)
         self.placement = HybridComponentPlacement(cfg, Cluster())
         rollout_world_size = self.placement.get_world_size("rollout")
+        auto_launch = self._omni_cfg.get("auto_launch", False)
+        if not self.only_eval and not auto_launch:
+            _validate_training_server_urls(
+                server_urls or [self._server_url], rollout_world_size
+            )
+        if auto_launch and server_urls:
+            _validate_training_server_urls(
+                server_urls, rollout_world_size, purpose="Managed vLLM-Omni server_urls"
+            )
+        self._server_url = self._server_url.strip().rstrip("/")
         self.actor_weight_src_rank = 0
         self._weight_sync_rollout_ranks = list(range(rollout_world_size))
         self._weight_sync_is_sender = self._rank == 0
@@ -305,51 +353,109 @@ class VllmOmniRolloutWorker(Worker):
     def collect_raw_transition_obs(self) -> bool:
         return self.collect_transitions and not self.enable_prefix
 
+    def _launch_managed_server(self, wte_backend: str) -> None:
+        parsed = urlsplit(self._server_url)
+        if (
+            parsed.scheme != "http"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.path.rstrip("/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                f"Expected a managed Omni HTTP origin, got {self._server_url!r}."
+            )
+        host = parsed.hostname
+        port = parsed.port
+        if not port:
+            port = self.acquire_free_port()
+        elif not self._omni_cfg.get("server_urls"):
+            port += self._rank
+        if port > 65535:
+            raise ValueError(
+                f"Managed Omni port {port} for rank {self._rank} exceeds 65535."
+            )
+
+        omni_bin = str(self._omni_cfg.get("server_bin", "vllm-omni"))
+        model_path = str(self._omni_cfg.get("model_path", self.model_cfg.model_path))
+        gpu_id = os.environ.get("CUDA_VISIBLE_DEVICES", str(self._ipc_device_index))
+        extra_env = {
+            "VLLM_OMNI_PI05_COMPILE": "1"
+            if self._omni_cfg.get("compile_policy", False)
+            else "0",
+            "VLLM_SERVER_DEV_MODE": "0",
+        }
+        cmd = [
+            omni_bin,
+            "serve",
+            model_path,
+            "--omni",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--enforce-eager",
+            "--disable-log-stats",
+        ]
+        deploy_cfg = self._omni_cfg.get("deploy_config")
+        set_weight_transfer_backend = not deploy_cfg
+        if deploy_cfg:
+            cmd.extend(["--deploy-config", str(deploy_cfg)])
+            if not self.only_eval:
+                deploy = OmegaConf.load(str(deploy_cfg))
+                if not deploy.get("base_config"):
+                    global_transfer = deploy.get("weight_transfer_config") or {}
+                    declared = []
+                    for stage in deploy.get("stages") or [{}]:
+                        args = OmegaConf.merge(stage, stage.get("engine_args") or {})
+                        transfer = args.get("weight_transfer_config") or global_transfer
+                        backend = transfer.get("backend")
+                        if backend is not None:
+                            declared.append(backend)
+                    if any(backend != wte_backend for backend in declared):
+                        raise ValueError(
+                            f"Omni deploy_config {deploy_cfg!r} uses WTE backends {declared!r}; "
+                            f"expected {wte_backend!r} from rollout.vllm_omni.weight_transfer_backend."
+                        )
+                    set_weight_transfer_backend = not declared
+        if set_weight_transfer_backend:
+            cmd.extend(
+                ["--weight-transfer-config", json.dumps({"backend": wte_backend})]
+            )
+        extra_env["MASTER_PORT"] = str(self.acquire_free_port())
+        log_dir = str(self._omni_cfg.get("server_log_dir", "/tmp/rlinf_omni_servers"))
+        self._launcher = ManagedHttpServerLauncher(
+            ManagedServerConfig(
+                command=cmd,
+                host=host,
+                port=port,
+                gpu_ids=gpu_id,
+                env=extra_env,
+                log_path=f"{log_dir}/omni_rank{self._rank}_gpu{gpu_id}.log",
+                startup_timeout_s=float(self._omni_cfg.get("startup_timeout_s", 300.0)),
+            )
+        )
+        self._launcher.start(wait_ready=True)
+        self._server_url = self._launcher.base_url
+
     def init_worker(self) -> None:
         self._launcher = None
-        if bool(self._omni_cfg.get("auto_launch", False)):
-            import os
-            from urllib.parse import urlparse
-
-            from rlinf.workers.rollout.wte_http_client import (
-                ManagedHttpServerLauncher,
-                ManagedServerConfig,
-            )
-            parsed = urlparse(self._server_url)
-            port = parsed.port or (8100 + self._rank)
-            host = parsed.hostname or "127.0.0.1"
-            omni_bin = str(self._omni_cfg.get("server_bin", "vllm-omni"))
-            model_path = str(self._omni_cfg.get("model_path", self.model_cfg.model_path))
-            gpu_id = os.environ.get("CUDA_VISIBLE_DEVICES", str(self._ipc_device_index))
-            extra_env = {
-                "VLLM_OMNI_PI05_COMPILE": "1" if bool(self._omni_cfg.get("compile_policy", False)) else "0",
-                "VLLM_SERVER_DEV_MODE": "0",
-            }
-            cmd = [
-                omni_bin, "serve", model_path, "--omni",
-                "--host", host, "--port", str(port),
-                "--enforce-eager", "--disable-log-stats",
-            ]
-            deploy_cfg = self._omni_cfg.get("deploy_config", None)
-            if deploy_cfg:
-                cmd.extend(["--deploy-config", str(deploy_cfg)])
-            else:
-                cmd.extend(["--weight-transfer-config", '{"backend":"ipc"}'])
-            log_dir = str(self._omni_cfg.get("server_log_dir", "/tmp/rlinf_omni_servers"))
-            self._launcher = ManagedHttpServerLauncher(
-                ManagedServerConfig(
-                    command=cmd,
-                    host=host,
-                    port=port,
-                    gpu_ids=gpu_id,
-                    env=extra_env,
-                    log_path=f"{log_dir}/omni_rank{self._rank}_gpu{gpu_id}.log",
-                    startup_timeout_s=float(self._omni_cfg.get("startup_timeout_s", 300.0)),
-                )
-            )
-            self._launcher.start(wait_ready=True)
-
         wte_backend = str(self._omni_cfg.get("weight_transfer_backend", "ipc"))
+        if wte_backend not in {"ipc", "nccl"}:
+            raise ValueError(
+                f"Expected Omni WTE backend 'ipc' or 'nccl', got {wte_backend!r}."
+            )
+        try:
+            if self._omni_cfg.get("auto_launch", False):
+                self._launch_managed_server(wte_backend)
+            self._connect_server(wte_backend)
+        except BaseException:
+            if self._launcher is not None:
+                self._launcher.stop()
+            raise
+
+    def _connect_server(self, wte_backend: str) -> None:
         nccl_lib_path = self._omni_cfg.get("nccl_lib_path", None)
         self._client = VllmOmniHTTPClient(
             self._server_url,
@@ -361,9 +467,15 @@ class VllmOmniRolloutWorker(Worker):
         caps = self._client.get_capabilities()
         if not self.only_eval:
             if not caps.get("train_trace"):
-                raise RuntimeError(f"vLLM-Omni server at {self._server_url} lacks train_trace capability: {caps}")
+                raise RuntimeError(
+                    f"vLLM-Omni server at {self._server_url} lacks train_trace capability: {caps}"
+                )
             if not caps.get("weight_reload"):
-                raise RuntimeError(f"vLLM-Omni server at {self._server_url} lacks weight_reload capability: {caps}")
+                raise RuntimeError(
+                    f"vLLM-Omni server at {self._server_url} lacks weight_reload capability. "
+                    f"Set weight_transfer_config.backend to {wte_backend!r} in the deploy configuration. "
+                    f"Server capabilities: {caps}."
+                )
         ver_str = str(caps.get("weight_version", "0"))
         self.version = int(ver_str) if ver_str.isdigit() else 0
 

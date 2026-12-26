@@ -214,16 +214,21 @@ class NcclWteSender:
         names: list[str] = []
         dtype_names: list[str] = []
         shapes: list[list[int]] = []
-        cuda_tensors: list[torch.Tensor] = []
+        broadcasts: list[tuple[torch.Tensor, ctypes.c_void_p, int, int]] = []
 
         for name, tensor in tensors.items():
+            nccl_dtype = _TORCH_TO_NCCL_DTYPE.get(tensor.dtype)
+            if nccl_dtype is None:
+                raise ValueError(
+                    f"NCCL weight transfer does not support {tensor.dtype} for {name!r}"
+                )
             t = tensor.detach().contiguous()
             if not t.is_cuda or t.device.index != self.device_index:
                 t = t.to(device=f"cuda:{self.device_index}", non_blocking=False)
             names.append(name)
             dtype_names.append(str(t.dtype).replace("torch.", ""))
             shapes.append(list(t.shape))
-            cuda_tensors.append(t)
+            broadcasts.append((t, ctypes.c_void_p(t.data_ptr()), t.numel(), nccl_dtype))
 
         update_info: dict[str, Any] = {
             "names": names,
@@ -237,18 +242,16 @@ class NcclWteSender:
         def _post_update(cli):
             return cli._post("/update_weights", {"update_info": update_info})
 
+        stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(self.device_index).cuda_stream)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(clients))) as pool:
             futs = [pool.submit(_post_update, c) for c in clients]
-            stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(self.device_index).cuda_stream)
-            for t in cuda_tensors:
-                nccl_dt = _TORCH_TO_NCCL_DTYPE[t.dtype]
-                ptr = ctypes.c_void_p(t.data_ptr())
+            for _, ptr, count, nccl_dtype in broadcasts:
                 self._check(
                     self._lib.ncclBroadcast(
                         ptr,
                         ptr,
-                        t.numel(),
-                        nccl_dt,
+                        count,
+                        nccl_dtype,
                         0,
                         self._comm,
                         stream_ptr,

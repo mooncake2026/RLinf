@@ -14,7 +14,11 @@ server_bin: "vllm"
 deploy_config: null
 server_log_dir: "/tmp/rlinf_vllm_omni_servers"
 startup_timeout_s: 360.0
+# Managed launch uses this port as the base for consecutive rollout ranks.
+# Omit the port to allocate it on the local node.
 server_url: "http://127.0.0.1:8200"
+# An explicit list assigns one URL per rank. External training requires distinct
+# endpoints when there is more than one rollout rank.
 server_urls: null
 ipc_device_index: 0
 ipc_device_indices: null

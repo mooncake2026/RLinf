@@ -32,6 +32,7 @@ import logging
 import os
 import pickle
 import signal
+import socket
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -406,7 +407,9 @@ class ManagedHttpServerLauncher:
 
     def __init__(self, cfg: ManagedServerConfig) -> None:
         self.cfg = cfg
-        self.base_url = f"http://{cfg.host}:{cfg.port}"
+        host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(cfg.host, cfg.host)
+        authority = f"[{host}]" if ":" in host else host
+        self.base_url = f"http://{authority}:{cfg.port}"
         self.client = WteHttpClient(self.base_url)
         self._proc: Optional[subprocess.Popen] = None
         self._log_file: Optional[Any] = None
@@ -429,29 +432,46 @@ class ManagedHttpServerLauncher:
         if self._proc is not None and self._proc.poll() is None:
             return self.client
 
-        stdout_target: Any = subprocess.DEVNULL
-        if self.cfg.log_path:
-            os.makedirs(os.path.dirname(self.cfg.log_path), exist_ok=True)
-            self._log_file = open(self.cfg.log_path, "ab")
-            stdout_target = self._log_file
+        self.stop()
+        try:
+            for family, socket_type, protocol, _, address in socket.getaddrinfo(
+                self.cfg.host, self.cfg.port, type=socket.SOCK_STREAM
+            ):
+                with socket.socket(family, socket_type, protocol) as listener:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        listener.bind(address)
+                    except OSError as exc:
+                        raise OSError(
+                            f"Cannot bind managed server at {self.base_url}: {exc}"
+                        ) from exc
 
-        logger.info(
-            "ManagedHttpServerLauncher: starting server on GPU %s (%s): %s",
-            self.cfg.gpu_ids,
-            self.base_url,
-            " ".join(self.cfg.command),
-        )
-        self._proc = subprocess.Popen(
-            self.cfg.command,
-            env=self._build_env(),
-            stdout=stdout_target,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        self.client._wte_initialized = False
+            stdout_target: Any = subprocess.DEVNULL
+            if self.cfg.log_path:
+                os.makedirs(os.path.dirname(self.cfg.log_path), exist_ok=True)
+                self._log_file = open(self.cfg.log_path, "ab")
+                stdout_target = self._log_file
 
-        if wait_ready:
-            self.wait_ready()
+            logger.info(
+                "ManagedHttpServerLauncher: starting server on GPU %s (%s): %s",
+                self.cfg.gpu_ids,
+                self.base_url,
+                " ".join(self.cfg.command),
+            )
+            self._proc = subprocess.Popen(
+                self.cfg.command,
+                env=self._build_env(),
+                stdout=stdout_target,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            self.client._wte_initialized = False
+
+            if wait_ready:
+                self.wait_ready()
+        except BaseException:
+            self.stop()
+            raise
         return self.client
 
     def wait_ready(self) -> None:
