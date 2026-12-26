@@ -157,6 +157,32 @@ class _OmniSamplingPlan:
     action_dim: int
 
 
+def _read_rollout_tensor(
+    response: dict[str, Any], field: str, expected_shape: tuple[int, ...]
+) -> torch.Tensor:
+    value = response.get(field)
+    if value is None:
+        raise RuntimeError(
+            f"vLLM-Omni training response is missing {field}; expected shape {expected_shape}."
+        )
+    tensor = np.asarray(value, dtype=np.float32)
+    if tensor.shape != expected_shape:
+        message = (
+            f"vLLM-Omni training response {field} has shape {tensor.shape}; "
+            f"expected {expected_shape}."
+        )
+        if (
+            tensor.ndim == len(expected_shape)
+            and tensor.shape[-2] != expected_shape[-2]
+        ):
+            message += (
+                " Align the server's chunk_size, n_action_steps and "
+                "policy_server_config.action_horizon with RLinf's openpi.action_horizon."
+            )
+        raise RuntimeError(message)
+    return torch.from_numpy(tensor)
+
+
 class VllmOmniRolloutWorker(Worker):
     """Embodied rollout worker backed by an external vLLM-Omni HTTP server."""
 
@@ -431,7 +457,23 @@ class VllmOmniRolloutWorker(Worker):
                 "preprocessed_inputs": preprocessed,
             }
         )
-        model_actions = torch.from_numpy(np.asarray(resp["model_actions"], dtype=np.float32))
+        if plan is None:
+            model_actions = torch.from_numpy(
+                np.asarray(resp["model_actions"], dtype=np.float32)
+            )
+        else:
+            action_shape = (self._model_action_horizon, self._model_action_dim)
+            model_actions = _read_rollout_tensor(
+                resp, "model_actions", (batch_size, *action_shape)
+            )
+            chains = _read_rollout_tensor(
+                resp, "chains", (batch_size, self._num_steps + 1, *action_shape)
+            )
+            trans_lp = _read_rollout_tensor(
+                resp,
+                "transition_logprobs",
+                (batch_size, self._num_steps, *action_shape),
+            )
         actions = apply_output_transform(
             self._output_transform_fn,
             {"actions": model_actions, "state": processed.state.cpu()},
@@ -439,7 +481,7 @@ class VllmOmniRolloutWorker(Worker):
         requested_chunks = int(self.model_cfg.num_action_chunks)
         actions = actions[:, :requested_chunks].to(dtype=torch.float32).contiguous()
 
-        if mode == "eval":
+        if plan is None:
             return actions, {
                 "prev_logprobs": None,
                 "prev_values": None,
@@ -450,9 +492,6 @@ class VllmOmniRolloutWorker(Worker):
                 "expert_label_flag": False,
             }
 
-        assert plan is not None
-        chains = torch.from_numpy(np.asarray(resp["chains"], dtype=np.float32))
-        trans_lp = torch.from_numpy(np.asarray(resp["transition_logprobs"], dtype=np.float32))
         cropped = trans_lp[:, :, : plan.action_chunk, : plan.action_dim]
         selected = plan.denoise_inds[:, 0]
         prev_logprobs = cropped[torch.arange(batch_size), selected].to(torch.float32).contiguous()
