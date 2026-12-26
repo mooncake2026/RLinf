@@ -204,6 +204,8 @@ class NcclWteSender:
         self,
         tensors: dict[str, torch.Tensor],
         clients: list[Any],
+        *,
+        update_id: Optional[str] = None,
     ) -> list[Any]:
         """Broadcast a batch of CUDA tensors over NCCL concurrently with HTTP /update_weights."""
         assert self.is_initialized, "Call init_group() before broadcast_tensors()"
@@ -223,12 +225,14 @@ class NcclWteSender:
             shapes.append(list(t.shape))
             cuda_tensors.append(t)
 
-        update_info = {
+        update_info: dict[str, Any] = {
             "names": names,
             "dtype_names": dtype_names,
             "shapes": shapes,
             "src": 0,
         }
+        if update_id is not None:
+            update_info["update_id"] = update_id
 
         def _post_update(cli):
             return cli._post("/update_weights", {"update_info": update_info})

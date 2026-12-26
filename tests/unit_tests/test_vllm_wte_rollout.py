@@ -19,7 +19,11 @@ Runs completely without GPUs, live vLLM/vLLM-Omni servers, or ``vllm`` imports.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import ctypes
+import logging
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import msgpack
@@ -28,6 +32,8 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
+from rlinf.hybrid_engines.weight_syncer.bucket_syncer import BucketWeightSyncer
+from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
 from rlinf.workers.rollout.nccl_wte_sender import (
     NcclWteSender,
     _resolve_nccl_lib_path,
@@ -35,6 +41,7 @@ from rlinf.workers.rollout.nccl_wte_sender import (
 from rlinf.workers.rollout.vllm.vllm_http_worker import VllmHttpRolloutWorker
 from rlinf.workers.rollout.vllm_omni.vllm_omni_rollout_worker import (
     VllmOmniHTTPClient,
+    VllmOmniRolloutWorker,
     _pack_tensor,
     _unpack_tensors,
     _VllmOmniWTEWeightTarget,
@@ -150,7 +157,7 @@ def test_vllm_omni_http_client_inherits_wte_and_msgpack_roundtrip() -> None:
 
 def test_vllm_omni_weight_target_filters_value_head() -> None:
     cli = MagicMock(spec=VllmOmniHTTPClient)
-    target = _VllmOmniWTEWeightTarget(cli, device_index=0)
+    target = _VllmOmniWTEWeightTarget(cli, device_index=0, update_id="update-a")
     with patch(
         "rlinf.workers.rollout.vllm_omni.vllm_omni_rollout_worker.new_to_old_state_dict",
         side_effect=lambda d: d,
@@ -166,6 +173,168 @@ def test_vllm_omni_weight_target_filters_value_head() -> None:
     cli.update_weights.assert_called_once()
     sent_dict = cli.update_weights.call_args.args[0]
     assert list(sent_dict.keys()) == ["action_in_proj.weight"]
+
+
+@pytest.mark.parametrize("backend", ["ipc", "nccl"])
+@pytest.mark.parametrize(
+    ("fail_update", "chunked", "legacy"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+        (False, False, True),
+    ],
+)
+def test_vllm_omni_weight_sync_preserves_session_id(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    fail_update: bool,
+    chunked: bool,
+    legacy: bool,
+) -> None:
+    client = VllmOmniHTTPClient("http://rollout", wte_backend=backend)
+    client._wte_initialized = True
+    monkeypatch.setattr(torch.Tensor, "to", lambda tensor, *args, **kwargs: tensor)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    if backend == "ipc":
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda device: SimpleNamespace(uuid="test-gpu"),
+        )
+        monkeypatch.setattr(
+            "torch.multiprocessing.reductions.reduce_tensor", lambda tensor: (None, ())
+        )
+    else:
+        lib = MagicMock()
+        lib.ncclBroadcast.return_value = 0
+        monkeypatch.setattr(ctypes, "CDLL", lambda _path: lib)
+        monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+        monkeypatch.setattr(
+            torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=1)
+        )
+        client._nccl_sender = NcclWteSender()
+        client._nccl_sender._comm = ctypes.c_void_p(1)
+
+    requests: list[tuple[str, dict]] = []
+    status_requests: list[str] = []
+    chunk_count = 2 if chunked else 1
+
+    def fake_get(url: str, *, timeout: float):
+        status_requests.append(url.removeprefix(client.base_url))
+        status = {"weight_version": "5"}
+        if not legacy:
+            status["active_update_id"] = None
+        return _mock_json_response(status)
+
+    def fake_post(url: str, *, json: dict, timeout: float):
+        path = url.removeprefix(client.base_url)
+        if path == "/start_weight_update" and "update_id" in json:
+            assert status_requests == ["/get_weight_version"]
+        requests.append((path, json))
+        if (
+            path == "/update_weights"
+            and fail_update
+            and len(requests) == chunk_count + 1
+        ):
+            raise RuntimeError("weight chunk failed")
+        return _mock_json_response(json)
+
+    monkeypatch.setattr(client._session, "get", fake_get)
+    monkeypatch.setattr(client._session, "post", fake_post)
+    worker = object.__new__(VllmOmniRolloutWorker)
+    worker._client = client
+    worker._ipc_device_index = 0
+    worker.version = 5
+    weights = {"model.action_in_proj.weight": torch.ones(2, 2)}
+
+    def sync() -> str:
+        if not chunked:
+            return worker.sync_model_from_actor_state_dict(weights)
+
+        worker.weight_syncer = BucketWeightSyncer(16, None, "cpu")
+        worker._rank = 0
+        worker._accelerator_type = AcceleratorType.NO_ACCEL
+        worker._timer_metrics = {}
+        worker._logger = logging.getLogger(__name__)
+        worker._stacklevel = 1
+        worker.torch_platform = None
+        worker.actor_group_name = "actor"
+        worker.actor_weight_src_rank = 0
+        worker._group_name = "rollout"
+        worker._weight_sync_rollout_ranks = [0]
+        worker._sync_weight_comm_options = None
+        buckets = iter(
+            [
+                {
+                    **weights,
+                    "total_buckets": torch.tensor(2),
+                    "syncer_version": torch.tensor(6),
+                },
+                {"model.action_out_proj.weight": torch.ones(2, 2)},
+            ]
+        )
+
+        async def recv_bucket():
+            return next(buckets)
+
+        worker.broadcast = lambda *args, **kwargs: SimpleNamespace(
+            async_wait=recv_bucket
+        )
+        asyncio.run(worker.sync_model_from_actor())
+        return str(worker.version)
+
+    if fail_update:
+        with pytest.raises(RuntimeError, match="weight chunk failed"):
+            sync()
+        last_path = "/abort_weight_update"
+        assert worker.version == 5
+    else:
+        assert sync() == "6"
+        last_path = "/finish_weight_update"
+        assert worker.version == 6
+
+    assert [path for path, _ in requests] == [
+        "/start_weight_update",
+        *(["/update_weights"] * chunk_count),
+        last_path,
+    ]
+    session_id = requests[0][1]["update_id"]
+    assert requests[-1][1]["update_id"] == session_id
+    updates = [body["update_info"] for _, body in requests[1:-1]]
+    names = ["action_in_proj.weight", "action_out_proj.weight"][:chunk_count]
+    for name, update in zip(names, updates, strict=True):
+        if legacy:
+            assert "update_id" not in update
+        else:
+            assert update["update_id"] == session_id
+        assert update["names"] == [name]
+        assert update["shapes"] == [[2, 2]]
+
+    if not fail_update:
+        client.start_weight_update()
+        client.update_weights({"weight": torch.ones(1)})
+        client.finish_weight_update(weight_version="7")
+        assert "update_id" not in requests[-3][1]
+        assert "update_id" not in requests[-2][1]["update_info"]
+        assert "update_id" not in requests[-1][1]
+
+
+def test_vllm_omni_sync_stops_if_weight_status_is_unavailable() -> None:
+    client = VllmOmniHTTPClient("http://rollout")
+    client._session.get = MagicMock(side_effect=ConnectionError("status unavailable"))
+    client._session.post = MagicMock()
+    worker = object.__new__(VllmOmniRolloutWorker)
+    worker._client = client
+    worker._ipc_device_index = 0
+    worker.version = 5
+
+    with pytest.raises(ConnectionError, match="status unavailable"):
+        worker.sync_model_from_actor_state_dict({"weight": torch.ones(1)})
+
+    client._session.get.assert_called_once()
+    client._session.post.assert_not_called()
 
 
 def test_managed_launcher_env_isolation_and_restart_catchup(monkeypatch: pytest.MonkeyPatch) -> None:

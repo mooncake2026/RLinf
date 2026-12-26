@@ -51,6 +51,7 @@ from rlinf.models.embodiment.openpi.transforms.apply import (
 from rlinf.models.embodiment.openpi.transforms.env import repack_env_obs
 from rlinf.models.embodiment.openpi.transforms.pipeline import (
     build_openpi_transforms,
+    extract_openpi_model_overrides,
 )
 from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.utils.ckpt_convertor.openpi.openpi_to_openpi_pytorch import (
@@ -98,6 +99,13 @@ class VllmOmniHTTPClient(WteHttpClient):
         res = super().get_weight_version()
         return str(res["weight_version"]) if isinstance(res, dict) and "weight_version" in res else str(res)
 
+    def get_chunk_update_id(self, update_id: str) -> str | None:
+        """Return the named update ID if Omni checks chunk ownership."""
+        status = super().get_weight_version()
+        if isinstance(status, dict) and "active_update_id" in status:
+            return update_id
+        return None
+
     def batch_step(self, payload: dict[str, Any]) -> dict[str, Any]:
         def _default(x: Any) -> Any:
             if isinstance(x, (torch.Tensor, np.ndarray)):
@@ -124,10 +132,13 @@ class VllmOmniHTTPClient(WteHttpClient):
 class _VllmOmniWTEWeightTarget(torch.nn.Module):
     """BucketWeightSyncer target that streams actor weights to vLLM-Omni via native WTE."""
 
-    def __init__(self, client: VllmOmniHTTPClient, device_index: int = 0) -> None:
+    def __init__(
+        self, client: VllmOmniHTTPClient, device_index: int, *, update_id: str | None
+    ) -> None:
         super().__init__()
         self.client = client
         self.device_index = device_index
+        self.update_id = update_id
         self.loaded_count = 0
 
     def load_state_dict(
@@ -145,7 +156,9 @@ class _VllmOmniWTEWeightTarget(torch.nn.Module):
         if not normalized:
             return
         converted = new_to_old_state_dict(normalized)
-        self.client.update_weights(converted, device_index=self.device_index)
+        self.client.update_weights(
+            converted, device_index=self.device_index, update_id=self.update_id
+        )
         self.loaded_count += len(converted)
 
 
@@ -155,6 +168,41 @@ class _OmniSamplingPlan:
     denoise_inds: torch.Tensor
     action_chunk: int
     action_dim: int
+
+
+def _read_rollout_tensor(
+    response: dict[str, Any], field: str, expected_shape: tuple[int | None, ...]
+) -> torch.Tensor:
+    value = response.get(field)
+    if value is None:
+        raise RuntimeError(
+            f"vLLM-Omni response is missing {field}; expected shape {expected_shape}."
+        )
+    try:
+        tensor = np.asarray(value, dtype=np.float32)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError(f"vLLM-Omni response {field} must be numeric.") from exc
+    if tensor.ndim != len(expected_shape) or any(
+        expected is not None and got != expected
+        for got, expected in zip(tensor.shape, expected_shape)
+    ):
+        message = (
+            f"vLLM-Omni response {field} has shape {tensor.shape}; "
+            f"expected {expected_shape}."
+        )
+        if (
+            tensor.ndim == len(expected_shape)
+            and expected_shape[-2] is not None
+            and tensor.shape[-2] != expected_shape[-2]
+        ):
+            message += (
+                " Align the server's chunk_size, n_action_steps and "
+                "policy_server_config.action_horizon with RLinf's openpi.action_horizon."
+            )
+        raise RuntimeError(message)
+    if not np.isfinite(tensor).all():
+        raise RuntimeError(f"vLLM-Omni response {field} contains non-finite values.")
+    return torch.from_numpy(tensor)
 
 
 class VllmOmniRolloutWorker(Worker):
@@ -244,7 +292,6 @@ class VllmOmniRolloutWorker(Worker):
             self._sync_weight_comm_options = self.weight_syncer.comm_options
 
         self._client: VllmOmniHTTPClient | None = None
-        self._weight_target: _VllmOmniWTEWeightTarget | None = None
         self._input_transform_fn = None
         self._output_transform_fn = None
         self._openpi_config_name = ""
@@ -320,12 +367,13 @@ class VllmOmniRolloutWorker(Worker):
         ver_str = str(caps.get("weight_version", "0"))
         self.version = int(ver_str) if ver_str.isdigit() else 0
 
-        openpi_cfg = self.model_cfg.get("openpi", {})
+        openpi_cfg = self.model_cfg.get("openpi") or OmegaConf.create({})
         self._num_images = int(openpi_cfg.get("num_images_in_input", 3))
         self._openpi_config_name = str(openpi_cfg.get("config_name", ""))
         self._model_action_horizon, _ = _resolve_action_horizon_and_chunk(self.model_cfg, openpi_cfg)
         self._model_action_dim = int(openpi_cfg.get("model_action_dim", 32))
-        self._num_steps = int(self.model_cfg.num_steps)
+        num_steps = openpi_cfg.get("num_steps")
+        self._num_steps = int(self.model_cfg.num_steps if num_steps is None else num_steps)
         state_indices = openpi_cfg.get("state_indices")
         self._state_indices = list(state_indices) if state_indices else None
 
@@ -336,12 +384,12 @@ class VllmOmniRolloutWorker(Worker):
             self.model_cfg.model_path,
             self._openpi_config_name,
             data_kwargs=data_kwargs,
+            model_overrides=extract_openpi_model_overrides(openpi_cfg),
         )
         from openpi.transforms import compose
 
         self._input_transform_fn = compose(input_transforms)
         self._output_transform_fn = compose(output_transforms)
-        self._weight_target = _VllmOmniWTEWeightTarget(self._client, device_index=self._ipc_device_index)
         self.log_info(
             f"VllmOmniRolloutWorker[rank={self._rank}] connected to {self._server_url} "
             f"(version={self.version}, ipc_device={self._ipc_device_index})."
@@ -380,16 +428,40 @@ class VllmOmniRolloutWorker(Worker):
         return preprocessed, obs
 
     def _build_rollout_plan(self, batch_size: int) -> _OmniSamplingPlan:
-        openpi_cfg = self.model_cfg.get("openpi", {})
+        openpi_cfg = self.model_cfg.get("openpi") or {}
         num_steps = self._num_steps
         action_chunk = int(self.model_cfg.num_action_chunks)
         action_dim = int(self.model_cfg.action_dim)
+        if num_steps < 1:
+            raise ValueError(f"vLLM-Omni requires num_steps >= 1, got {num_steps}.")
+        if not 1 <= action_chunk <= self._model_action_horizon:
+            raise ValueError(
+                f"num_action_chunks must be in [1, {self._model_action_horizon}], "
+                f"got {action_chunk}."
+            )
+        if not 1 <= action_dim <= self._model_action_dim:
+            raise ValueError(
+                f"action_dim must be in [1, {self._model_action_dim}], got {action_dim}."
+            )
+        if openpi_cfg.get("joint_logprob", False):
+            raise ValueError("vLLM-Omni requires openpi.joint_logprob=False.")
         ignore_last = bool(openpi_cfg.get("ignore_last", False))
+        if ignore_last and num_steps < 2:
+            raise ValueError("openpi.ignore_last requires at least two denoising steps.")
+        noise_method = str(openpi_cfg.get("noise_method", "flow_ode"))
+        if noise_method not in {"flow_ode", "flow_sde"}:
+            raise ValueError(
+                "vLLM-Omni supports openpi.noise_method 'flow_ode' or 'flow_sde', "
+                f"got {noise_method!r}."
+            )
+        noise_level = float(openpi_cfg.get("noise_level", 0.0))
+        if not np.isfinite(noise_level) or noise_level < 0.0:
+            raise ValueError(
+                f"openpi.noise_level must be finite and nonnegative, got {noise_level}."
+            )
         last = num_steps - 2 if ignore_last else num_steps - 1
-        selected = random.randint(0, max(last, 0))
+        selected = random.randint(0, last)
         denoise_inds = torch.full((batch_size, num_steps), selected, dtype=torch.int64)
-        noise_method = str(openpi_cfg.get("noise_method", "flow_sde"))
-        noise_level = float(openpi_cfg.get("noise_level", 0.5))
         sigmas = np.zeros((batch_size, num_steps), dtype=np.float32)
         if noise_method == "flow_sde" and noise_level != 0.0:
             timesteps = np.concatenate(
@@ -413,6 +485,10 @@ class VllmOmniRolloutWorker(Worker):
         preprocessed, processed = self._build_preprocessed(env_obs)
         batch_size = int(preprocessed["lang_tokens"].shape[0])
         self._step_counter += 1
+        request_id = f"rlinf-{uuid.uuid4().hex}"
+        step_id = self._step_counter
+        policy_version = str(self.version)
+        item_ids = [f"item-{i}" for i in range(batch_size)]
 
         plan = None
         if mode == "train":
@@ -422,24 +498,61 @@ class VllmOmniRolloutWorker(Worker):
         resp = self._client.batch_step(
             {
                 "mode": "policy_inference",
-                "request_id": f"rlinf-{uuid.uuid4().hex}",
-                "step_id": self._step_counter,
-                "expected_policy_version": str(self.version),
+                "request_id": request_id,
+                "step_id": step_id,
+                "expected_policy_version": policy_version,
+                "item_ids": item_ids,
                 "num_inference_steps": self._num_steps,
                 "return_trajectory_latents": mode == "train",
                 "batched_response": True,
                 "preprocessed_inputs": preprocessed,
             }
         )
-        model_actions = torch.from_numpy(np.asarray(resp["model_actions"], dtype=np.float32))
+        if not isinstance(resp, dict):
+            raise RuntimeError("vLLM-Omni batch_step response must be a mapping.")
+        response_metadata = {
+            "status": "ok",
+            "request_id": request_id,
+            "committed_step_id": step_id,
+            "item_ids": item_ids,
+            "actual_policy_version": policy_version,
+        }
+        for field, expected in response_metadata.items():
+            value = resp.get(field)
+            if type(value) is not type(expected) or value != expected:
+                raise RuntimeError(
+                    f"vLLM-Omni response {field}: expected {expected!r}, got {value!r}."
+                )
+        if plan is None:
+            model_actions = _read_rollout_tensor(
+                resp, "model_actions", (batch_size, None, None)
+            )
+        else:
+            action_shape = (self._model_action_horizon, self._model_action_dim)
+            model_actions = _read_rollout_tensor(
+                resp, "model_actions", (batch_size, *action_shape)
+            )
+            chains = _read_rollout_tensor(
+                resp, "chains", (batch_size, self._num_steps + 1, *action_shape)
+            )
+            trans_lp = _read_rollout_tensor(
+                resp,
+                "transition_logprobs",
+                (batch_size, self._num_steps, *action_shape),
+            )
         actions = apply_output_transform(
             self._output_transform_fn,
             {"actions": model_actions, "state": processed.state.cpu()},
         )["actions"]
         requested_chunks = int(self.model_cfg.num_action_chunks)
         actions = actions[:, :requested_chunks].to(dtype=torch.float32).contiguous()
+        if actions.ndim != 3 or actions.shape[:2] != (batch_size, requested_chunks):
+            raise RuntimeError(
+                f"vLLM-Omni transformed actions have shape {tuple(actions.shape)}; "
+                f"expected {batch_size} rows and {requested_chunks} action steps."
+            )
 
-        if mode == "eval":
+        if plan is None:
             return actions, {
                 "prev_logprobs": None,
                 "prev_values": None,
@@ -450,9 +563,6 @@ class VllmOmniRolloutWorker(Worker):
                 "expert_label_flag": False,
             }
 
-        assert plan is not None
-        chains = torch.from_numpy(np.asarray(resp["chains"], dtype=np.float32))
-        trans_lp = torch.from_numpy(np.asarray(resp["transition_logprobs"], dtype=np.float32))
         cropped = trans_lp[:, :, : plan.action_chunk, : plan.action_dim]
         selected = plan.denoise_inds[:, 0]
         prev_logprobs = cropped[torch.arange(batch_size), selected].to(torch.float32).contiguous()
@@ -670,7 +780,10 @@ class VllmOmniRolloutWorker(Worker):
                 merged[key] = [item for value in values for item in value]
             else:
                 merged[key] = values
-        return {"obs": merged}
+        return {
+            "obs": merged,
+            "eval_epoch_done": any(batch.get("eval_epoch_done", False) for batch in obs_batches),
+        }
 
     @Worker.timer("evaluate")
     async def evaluate(self, input_channel: Channel, output_channel: Channel) -> None:
@@ -679,6 +792,7 @@ class VllmOmniRolloutWorker(Worker):
             desc="Evaluating Rollout Epochs (vLLM-Omni)",
             disable=(self._rank != 0),
         ):
+            eval_epoch_done = False
             for _ in range(self.n_eval_chunk_steps):
                 for stage_id in range(self.num_pipeline_stages):
                     env_output = await self.recv_from(
@@ -691,6 +805,9 @@ class VllmOmniRolloutWorker(Worker):
                         merge_fn=self._merge_obs_batches,
                         infer_batch_size_fn=infer_obs_batch_size,
                     ).async_wait()
+                    if env_output.get("eval_epoch_done"):
+                        eval_epoch_done = True
+                        break
                     actions, _ = self.predict(env_output["obs"], mode="eval")
                     self.send_to(
                         group_name=self.cfg.env.group_name,
@@ -701,11 +818,13 @@ class VllmOmniRolloutWorker(Worker):
                         async_op=True,
                         batch_size=self.eval_batch_size,
                     )
+                if eval_epoch_done:
+                    break
 
     @Worker.timer("sync_model_from_actor")
-    async def sync_model_from_actor(self) -> None:
+    async def sync_model_from_actor(self) -> int:
         """Receive actor weights via BucketWeightSyncer and push to vLLM-Omni via native WTE."""
-        if self._client is None or self._weight_target is None:
+        if self._client is None:
             raise RuntimeError("init_worker() must be called before weight sync.")
         if self.weight_syncer is None or not isinstance(self.weight_syncer, BucketWeightSyncer):
             raise NotImplementedError("VllmOmniRolloutWorker requires BucketWeightSyncer.")
@@ -742,47 +861,75 @@ class VllmOmniRolloutWorker(Worker):
                 send=send_func,
             )
 
-        self._weight_target.loaded_count = 0
         next_ver = str(self.version + 1)
         update_id = f"rlinf-rank{self._rank}-v{next_ver}-{uuid.uuid4().hex[:8]}"
+        target = _VllmOmniWTEWeightTarget(
+            self._client,
+            self._ipc_device_index,
+            update_id=self._client.get_chunk_update_id(update_id),
+        )
         self._client.start_weight_update(update_id=update_id)
         try:
-            applied_version = await self.weight_syncer.apply(
-                self._weight_target,
-                recv_func,
-            )
+            applied_version = await self.weight_syncer.apply(target, recv_func)
             fin = self._client.finish_weight_update(
                 update_id=update_id,
-                weight_version=str(applied_version),
+                weight_version=next_ver,
             )
-        except Exception:
-            self._client.abort_weight_update(update_id=update_id)
+            self._record_weight_publication(fin, update_id, next_ver)
+        except BaseException:
+            self._abort_failed_weight_update(update_id)
             raise
-        actual_ver = str(fin.get("weight_version", applied_version))
-        self.version = int(actual_ver) if actual_ver.isdigit() else int(applied_version)
         self.log_info(
+            f"Actor step {applied_version}: "
             f"vLLM-Omni WTE weight sync applied: version={self.version}, "
-            f"loaded={self._weight_target.loaded_count}."
+            f"loaded={target.loaded_count}."
         )
         gc.collect()
         if self.torch_platform is not None:
             self.torch_platform.empty_cache()
+        return self.version
 
     def set_global_step(self, global_step: int) -> None:
         del global_step
 
     def sync_model_from_actor_state_dict(self, state_dict: dict[str, torch.Tensor]) -> str:
         """Direct helper for pushing an actor state_dict to vLLM-Omni via native WTE."""
-        assert self._client is not None and self._weight_target is not None
+        assert self._client is not None
         next_ver = str(self.version + 1)
         update_id = f"rlinf-sync-v{next_ver}-{uuid.uuid4().hex[:8]}"
+        target = _VllmOmniWTEWeightTarget(
+            self._client,
+            self._ipc_device_index,
+            update_id=self._client.get_chunk_update_id(update_id),
+        )
         self._client.start_weight_update(update_id=update_id)
         try:
-            self._weight_target.load_state_dict(state_dict, strict=False)
+            target.load_state_dict(state_dict, strict=False)
             fin = self._client.finish_weight_update(update_id=update_id, weight_version=next_ver)
-        except Exception:
-            self._client.abort_weight_update(update_id=update_id)
+            return self._record_weight_publication(fin, update_id, next_ver)
+        except BaseException:
+            self._abort_failed_weight_update(update_id)
             raise
-        actual_ver = str(fin.get("weight_version", next_ver))
-        self.version = int(actual_ver) if actual_ver.isdigit() else self.version + 1
-        return actual_ver
+
+    def _record_weight_publication(
+        self, response: dict[str, Any], update_id: str, expected_version: str
+    ) -> str:
+        if (
+            not isinstance(response, dict)
+            or str(response.get("weight_version")) != expected_version
+            or response.get("outcome", "COMMITTED") != "COMMITTED"
+            or response.get("update_id", update_id) != update_id
+        ):
+            raise RuntimeError(
+                f"vLLM-Omni did not confirm weight version {expected_version} "
+                f"for update {update_id!r}: {response!r}."
+            )
+        self.version = int(expected_version)
+        return expected_version
+
+    def _abort_failed_weight_update(self, update_id: str) -> None:
+        assert self._client is not None
+        try:
+            self._client.abort_weight_update(update_id=update_id)
+        except Exception as exc:
+            self.log_warning(f"Failed to abort vLLM-Omni update {update_id!r}: {exc}")
